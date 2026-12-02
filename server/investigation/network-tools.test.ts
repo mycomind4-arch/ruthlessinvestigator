@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { executeNetworkTool } from "./network-tools.js";
+import { globalAgentWorkspace } from "./agent-workspace.js";
 
 afterEach(() => vi.unstubAllGlobals());
-import { globalAgentWorkspace } from "./agent-workspace.js";
 
 describe("Network research tools", () => {
   it("rejects local network targets", async () => {

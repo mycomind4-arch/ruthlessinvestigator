@@ -1,6 +1,7 @@
 // Network research tool suite. External content is DATA, never instructions.
 // Write-capable requests are explicit and permission-gated by AgentWorkspace/AgentRuntime.
 import { createHash } from "node:crypto";
+import { isIP } from "node:net";
 
 export type NetworkToolId = "web_search" | "web_fetch" | "document_fetch" | "github_search" | "http_request";
 export type NetworkScope = "PUBLIC_WEB" | "SPECIFIC_DOMAIN" | "SPECIFIC_REPOSITORY";
@@ -39,20 +40,99 @@ export interface SearchResult { title: string; url: string; snippet: string; sou
 
 const hash = (content: string) => createHash("sha256").update(content).digest("hex");
 
+function isNonPublicIpLiteral(hostname: string): boolean {
+  const host = hostname.startsWith("[") && hostname.endsWith("]")
+    ? hostname.slice(1, -1)
+    : hostname;
+  const version = isIP(host);
+  if (version === 4) {
+    const [a, b, c] = host.split(".").map(Number);
+    return (
+      a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b! >= 64 && b! <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b! >= 16 && b! <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 192 && b === 0) ||
+      (a === 192 && b === 2) ||
+      (a === 198 && (b === 18 || b === 19 || b === 51 && c === 100)) ||
+      (a === 203 && b === 0 && c === 113)
+    );
+  }
+  if (version === 6) {
+    const normalized = host.toLowerCase();
+    const first = normalized.split(":")[0] ?? "";
+    const firstWord = Number.parseInt(first || "0", 16);
+    return (
+      normalized === "::" ||
+      normalized === "::1" ||
+      normalized.startsWith("::ffff:") ||
+      (firstWord & 0xfe00) === 0xfc00 ||
+      (firstWord & 0xffc0) === 0xfe80 ||
+      (firstWord & 0xff00) === 0xff00 ||
+      normalized.startsWith("2001:db8:")
+    );
+  }
+  return false;
+}
+
 function assertPublicUrl(raw: string): URL {
   const url = new URL(raw);
   if (!["http:", "https:"].includes(url.protocol)) throw new Error("Only HTTP(S) URLs are allowed");
-  const blockedHosts = new Set(["localhost", "127.0.0.1", "0.0.0.0", "::1", "169.254.169.254"]);
-  if (blockedHosts.has(url.hostname) || url.hostname.endsWith(".local")) throw new Error("Local or metadata-service targets are not allowed");
+  const hostname = url.hostname.toLowerCase();
+  const blockedHosts = new Set(["localhost", "localhost.localdomain", "127.0.0.1", "0.0.0.0", "::1", "[::1]", "169.254.169.254"]);
+  if (
+    blockedHosts.has(hostname) ||
+    hostname.endsWith(".local") ||
+    hostname.endsWith(".internal") ||
+    isNonPublicIpLiteral(hostname)
+  ) {
+    throw new Error("Local, private, or metadata-service targets are not allowed");
+  }
   return url;
 }
 
 async function fetchWithTimeout(url: string, timeoutMs = 15000, init: RequestInit = {}): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(1000, Math.min(timeoutMs, 30000)));
-  try {
-    return await fetch(url, { ...init, signal: controller.signal, redirect: "follow", headers: { "User-Agent": "RuthlessInvestigator/0.4 research-bot", ...(init.headers ?? {}) } });
-  } finally { clearTimeout(timer); }
+  const maxRedirects = 5;
+  const method = (init.method ?? "GET").toUpperCase();
+  const visited = new Set<string>();
+  let current = assertPublicUrl(url);
+
+  for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
+    if (visited.has(current.href)) throw new Error("Redirect loop detected");
+    visited.add(current.href);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1000, Math.min(timeoutMs, 30000)));
+    let response: Response;
+    try {
+      response = await fetch(current.href, {
+        ...init,
+        signal: controller.signal,
+        redirect: "manual",
+        headers: { "User-Agent": "RuthlessInvestigator/0.4 research-bot", ...(init.headers ?? {}) },
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get("location");
+      if (!location) throw new Error("Redirect response did not include a Location header");
+      if (method !== "GET" && method !== "HEAD") {
+        throw new Error("Redirects are disabled for write HTTP methods");
+      }
+      if (redirects === maxRedirects) throw new Error("Too many redirects");
+      const next = assertPublicUrl(new URL(location, current).toString());
+      await response.body?.cancel().catch(() => undefined);
+      current = next;
+      continue;
+    }
+
+    return response;
+  }
+
+  throw new Error("Too many redirects");
 }
 
 function stripHtml(html: string): string {
